@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Uncanny Reddit Tales
 // @namespace    https://github.com/Myst1cX/uncanny-reddit-tales
-// @version      2.6
+// @version      2.7
 // @description  Browse horror/scary/uncanny Reddit stories from your own collection of handpicked users and subreddits. Import/export/edit your list, fetch random stories, and more!
 // @author       Myst1cX
 // @match        https://www.reddit.com/*
@@ -12,6 +12,16 @@
 // @downloadURL  https://raw.githubusercontent.com/Myst1cX/uncanny-reddit-tales/main/uncanny-reddit-tales.user.js
 // ==/UserScript==
 
+// VERSION 2.7: What changed since v2.6
+// Your list: searching, sorting and editing no longer delete entries or overwrite the
+// "First Added" order, and Export always saves the whole list. Import also reads /r/
+// and /u/ forms (including old Reddit links) and says so when it finds no names.
+// Random picks: "Pick from" chooses subreddits, users or both, with live counts.
+// Random Story now includes users, avoids recently opened stories, skips mod and
+// announcement posts (and pinned posts in subreddits), and moves on from empty entries.
+// Window: opens at the bottom right with no backdrop, drags by its title without
+// widening, has collapsible lists, a ✕ close button and clearer buttons and messages.
+
 (function() {
 'use strict';
 
@@ -20,13 +30,18 @@ const urtStyle = document.createElement('style');
 urtStyle.textContent = `
 #urt-modal {
   display: none; position:fixed; top:0; left:0; width:100vw; height:100vh;
-  background: rgba(26,26,27,0.97); z-index: 9999; justify-content: center; align-items: center;
+  z-index: 9999; justify-content: flex-end; align-items: flex-end;
+  box-sizing: border-box; padding: 0 12px 50px; /* bottom-right, above the circle button */
+  pointer-events: none; /* no backdrop: the page stays usable */
 }
 #urt-modal-container {
   background: #181818; color: #d7dadc; border-radius: 8px; padding: 10px 6px;
   min-width: 280px; max-width: 94vw; box-shadow: 0 0 10px #000;
   display: flex; flex-direction: column; gap: 8px;
+  pointer-events: auto; box-sizing: border-box; /* border-box stops widening on each click */
+  width: 420px; max-height: calc(100vh - 62px); overflow-y: auto;
 }
+#urt-title-row { cursor: move; touch-action: none; }
 #urt-title-row {
   display: flex; flex-direction: column; align-items: center; gap: 2px; margin-bottom: 2px;
 }
@@ -102,11 +117,9 @@ urtStyle.textContent = `
   font-size: 0.93em;           /* match dropdown font size */
   padding: 0 5px;              /* match dropdown horizontal padding */
   margin-top: 8px;
-  margin-left: 12px;
-  margin-right: 12px;
-  width: 180px;
-  min-width: 90px;
-  max-width: 240px;
+  margin-left: 6px;
+  margin-right: 6px;
+  width: 90px;                 /* same size for both boxes */
   box-sizing: border-box;
   outline: none;
   transition: border-color .15s;
@@ -173,10 +186,35 @@ urtStyle.textContent = `
 #urt-modal textarea:focus {
   outline: none !important;
 }
+#urt-title-row { position: relative; }
+#urt-modal #urt-close {
+  position: absolute; top: -4px; right: 0; min-width: 28px; padding: 4px 0; background: none;
+}
+#urt-modal .urt-buttons.bottom { flex-direction: column; }
+#urt-pick-row { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 0.85em; color: #aaa; }
+#urt-pick-row label { margin: 0; }
+#urt-modal #urt-mode {
+  background: #282828; color: #d7dadc; border: 1px solid #444; border-radius: 4px;
+  width: 100px; height: 1.8em; min-height: 0; padding: 0 5px; margin: 0; font-size: 1em; line-height: 1.6; flex: none;
+}
+#urt-modal #urt-random-story { background: #a93a12; color: #fff; }
+#urt-modal #urt-random-story:hover { background: #8f3110; }
+#urt-modal #urt-subreddits, #urt-modal #urt-users { display: block; }
+#urt-modal .urt-buttons.bottom { margin-top: 10px; }
+#urt-pick-row { margin-bottom: 12px; } /* same space above and below */
+.urt-list-label { cursor: pointer; user-select: none; }
+.urt-list-label::before { content: "▾"; width: 1em; color: #aaa; }
+.urt-collapsed .urt-list-label::before { content: "▸"; }
+.urt-collapsed textarea { display: none !important; }
+.urt-collapsed input, .urt-collapsed .urt-sort-control { visibility: hidden; }
+@media (min-width: 481px) {
+  .urt-list-label { flex: 1; } /* lines both search boxes up on the right */
+}
 @media (max-width: 480px) {
   #urt-modal-container { min-width: unset; padding: 4px 1px; }
   .urt-buttons { flex-direction: column; gap: 5px; }
   .urt-sort-inline { flex-direction: column; align-items: stretch; gap:3px;}
+  #urt-search-subs, #urt-search-users { width: auto; margin: 0; }
 }
 #urt-circle-btn {
   position: fixed;
@@ -217,6 +255,7 @@ const modalHTML = `
   <div id="urt-modal-container">
     <div id="urt-title-row">
       <h2>Uncanny Reddit Tales</h2>
+      <button id="urt-close" title="Close">✕</button>
     </div>
     <div class="urt-row">
       <button id="urt-import-btn">Import</button>
@@ -230,7 +269,7 @@ const modalHTML = `
   <div class="urt-list-label">
     Subreddits <span class="urt-label-hint">(r/name, one per line)</span>
   </div>
-  <input type="text" id="urt-search-subs" placeholder="Search subreddits..." />
+  <input type="text" id="urt-search-subs" placeholder="Search" />
   <span class="urt-sort-control">
     <label for="urt-sort-subs">Sort:</label>
     <select id="urt-sort-subs">
@@ -248,7 +287,7 @@ const modalHTML = `
   <div class="urt-list-label">
     Users <span class="urt-label-hint">(u/name, one per line)</span>
   </div>
-  <input type="text" id="urt-search-users" placeholder="Search users..." />
+  <input type="text" id="urt-search-users" placeholder="Search" />
   <span class="urt-sort-control">
     <label for="urt-sort-users">Sort:</label>
     <select id="urt-sort-users">
@@ -263,9 +302,17 @@ const modalHTML = `
 </div>
     </div>
     <div class="urt-buttons bottom">
-      <button id="urt-random-story">Random Story</button>
-      <button id="urt-random-link">Random Visit</button>
-      <button id="urt-close">Close</button>
+      <div id="urt-pick-row">
+        <label for="urt-mode">Pick from:</label>
+        <select id="urt-mode">
+          <option value="all">All</option>
+          <option value="subreddits">Subreddits</option>
+          <option value="users">Users</option>
+        </select>
+        <span id="urt-count"></span>
+      </div>
+      <button id="urt-random-story" title="Opens a random story">Random Story</button>
+      <button id="urt-random-link" title="Opens a random subreddit or user page">Random Page</button>
     </div>
     <div id="urt-msg" class="urt-msg"></div>
   </div>
@@ -273,81 +320,61 @@ const modalHTML = `
 `;
 document.body.insertAdjacentHTML('beforeend', modalHTML);
 
-function filterTextArea(type, searchInputId, textAreaId) {
-  const searchValue = document.getElementById(searchInputId).value.trim().toLowerCase();
-  const lists = loadLists();
-  const items = type === 'subreddit' ? lists.subreddits : lists.users;
-  const prefix = type === 'subreddit' ? 'r/' : 'u/';
-  const filtered = searchValue
-    ? items.filter(x => (prefix + x).toLowerCase().includes(searchValue))
-    : items;
-  document.getElementById(textAreaId).value = filtered.map(x => prefix + x).join('\n');
+// The boxes may show only part of your list (search) or in another order (sort),
+// so we remember what was shown and apply only your edits to the saved list.
+let shown = { subreddits: [], users: [] };
+
+function render(key) {
+  const name = key === 'subreddits' ? 'subs' : 'users';
+  const prefix = key === 'subreddits' ? 'r/' : 'u/';
+  const search = document.getElementById('urt-search-' + name).value.trim().toLowerCase();
+  let list = sortList(loadLists()[key], document.getElementById('urt-sort-' + name).value);
+  if (search) list = list.filter(x => (prefix + x).includes(search));
+  shown[key] = list;
+  document.getElementById('urt-' + key).value = list.map(x => prefix + x).join('\n');
+  updateCount();
 }
 
-document.getElementById('urt-search-subs').addEventListener('input', function() {
-  if (!this.value.trim()) {
-    refreshTextAreas();
-  } else {
-    filterTextArea('subreddit', 'urt-search-subs', 'urt-subreddits');
-  }
-});
-document.getElementById('urt-search-users').addEventListener('input', function() {
-  if (!this.value.trim()) {
-    refreshTextAreas();
-  } else {
-    filterTextArea('user', 'urt-search-users', 'urt-users');
-  }
+function saveBox(key) {
+  const typed = [...new Set(document.getElementById('urt-' + key).value.split('\n')
+    .map(x => x.trim().replace(/^\/?(r|u)\//i, '').toLowerCase()).filter(Boolean))];
+  const lists = loadLists();
+  // Delete only lines that were visible and are now gone
+  const removed = new Set(shown[key].filter(x => !typed.includes(x)));
+  const kept = lists[key].filter(x => !removed.has(x));
+  lists[key] = [...kept, ...typed.filter(x => !kept.includes(x))]; // new ones go last
+  saveLists(lists.subreddits, lists.users);
+  render(key);
+}
+
+document.getElementById('urt-search-subs').addEventListener('input', () => render('subreddits'));
+document.getElementById('urt-search-users').addEventListener('input', () => render('users'));
+
+// --- Collapsible lists: click a heading to show or hide it (remembered) ---
+document.querySelectorAll('.urt-list-label').forEach((label, i) => {
+  const key = ['urt-hide-subs', 'urt-hide-users'][i];
+  const section = label.parentElement.parentElement;
+  label.title = 'Show or hide list';
+  section.classList.toggle('urt-collapsed', localStorage.getItem(key) === '1');
+  label.onclick = () => localStorage.setItem(key, section.classList.toggle('urt-collapsed') ? '1' : '0');
 });
 
 // --- Utility Functions ---
+let msgTimer;
 function showMsg(msg, timeout=3200) {
   const e = document.getElementById('urt-msg');
   e.textContent = msg;
   e.style.display = 'block';
-  setTimeout(()=>{e.style.display='none';}, timeout);
+  clearTimeout(msgTimer); // an older timer must not hide a newer message
+  msgTimer = setTimeout(()=>{e.style.display='none';}, timeout);
 }
 
 function parseEntries(text) {
-  const subredditSet = new Set();
-  const userSet = new Set();
-
-  // Find all r/subreddit matches
-  const subMatches = text.match(/(?:^|[^\w\/])r\/([A-Za-z0-9_]+)/gi);
-  if (subMatches) {
-    subMatches.forEach(match => {
-      const sub = match.match(/r\/([A-Za-z0-9_]+)/i);
-      if (sub) subredditSet.add(sub[1].toLowerCase());
-    });
-  }
-
-  // Find all u/username matches
-  const userMatches = text.match(/(?:^|[^\w\/])u\/([A-Za-z0-9_-]+)/gi);
-  if (userMatches) {
-    userMatches.forEach(match => {
-      const user = match.match(/u\/([A-Za-z0-9_-]+)/i);
-      if (user) userSet.add(user[1].toLowerCase());
-    });
-  }
-
-  // Also support reddit URLs
-  const subUrlMatches = text.match(/reddit\.com\/r\/([A-Za-z0-9_]+)/gi);
-  if (subUrlMatches) {
-    subUrlMatches.forEach(match => {
-      const sub = match.match(/r\/([A-Za-z0-9_]+)/i);
-      if (sub) subredditSet.add(sub[1].toLowerCase());
-    });
-  }
-  const userUrlMatches = text.match(/reddit\.com\/user\/([A-Za-z0-9_-]+)/gi);
-  if (userUrlMatches) {
-    userUrlMatches.forEach(match => {
-      const user = match.match(/user\/([A-Za-z0-9_-]+)/i);
-      if (user) userSet.add(user[1].toLowerCase());
-    });
-  }
-
+  // Reads r/name, /r/name, u/name, /u/name and www, old or new reddit.com links
+  const find = re => [...new Set([...text.matchAll(re)].map(m => m[1].toLowerCase()))];
   return {
-    subreddits: Array.from(subredditSet),
-    users: Array.from(userSet)
+    subreddits: find(/(?:^|[^\w\/]|reddit\.com)\/?r\/([A-Za-z0-9_]+)/gi),
+    users: find(/(?:^|[^\w\/]|reddit\.com)\/?(?:u|user)\/([A-Za-z0-9_-]+)/gi)
   };
 }
 
@@ -376,14 +403,36 @@ function sortList(list, order) {
   return [...list];
 }
 
+// The part of the saved list chosen in "Pick from"
+function pickLists() {
+  const { subreddits, users } = loadLists();
+  const mode = document.getElementById('urt-mode').value;
+  return {
+    subreddits: mode === 'users' ? [] : subreddits,
+    users: mode === 'subreddits' ? [] : users
+  };
+}
+
+function updateCount() {
+  const { subreddits, users } = pickLists();
+  const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const parts = [];
+  const mode = document.getElementById('urt-mode').value;
+  if (mode !== 'users') parts.push(count(subreddits.length, 'subreddit'));
+  if (mode !== 'subreddits') parts.push(count(users.length, 'user'));
+  document.getElementById('urt-count').textContent = parts.join(', ');
+}
+
+// Remember the choice between visits
+document.getElementById('urt-mode').value = localStorage.getItem('urt-mode') || 'all';
+document.getElementById('urt-mode').onchange = function() {
+  localStorage.setItem('urt-mode', this.value);
+  updateCount();
+};
+
 function refreshTextAreas() {
-  const lists = loadLists();
-  const subsSort = document.getElementById('urt-sort-subs').value;
-  const usersSort = document.getElementById('urt-sort-users').value;
-  const sortedSubs = sortList(lists.subreddits, subsSort);
-  const sortedUsers = sortList(lists.users, usersSort);
-  document.getElementById('urt-subreddits').value = prefixList(sortedSubs, 'subreddit').join('\n');
-  document.getElementById('urt-users').value = prefixList(sortedUsers, 'user').join('\n');
+  render('subreddits');
+  render('users');
 }
 
 // --- Button Logic ---
@@ -394,6 +443,9 @@ document.getElementById('urt-import-btn').onclick = function() {
     return;
   }
   const { subreddits: importedSubs, users: importedUsers } = parseEntries(importText);
+  if (!importedSubs.length && !importedUsers.length) {
+    return showMsg('No names found. Use r/name, u/name or a Reddit link.');
+  }
   const lists = loadLists();
   const existingSubs = new Set(lists.subreddits.map(x=>x.toLowerCase()));
   const existingUsers = new Set(lists.users.map(x=>x.toLowerCase()));
@@ -414,10 +466,9 @@ document.getElementById('urt-import-btn').onclick = function() {
 document.getElementById('urt-export-btn').onclick = function() {
   const subsSort = document.getElementById('urt-sort-subs').value;
   const usersSort = document.getElementById('urt-sort-users').value;
-  let subreddits = document.getElementById('urt-subreddits').value.trim().split('\n').map(x => x.replace(/^r\//i,'').trim().toLowerCase()).filter(Boolean);
-  let users = document.getElementById('urt-users').value.trim().split('\n').map(x => x.replace(/^u\//i,'').trim().toLowerCase()).filter(Boolean);
-  subreddits = sortList(subreddits, subsSort);
-  users = sortList(users, usersSort);
+  // Export the saved list, not the (possibly filtered) boxes
+  const subreddits = sortList(loadLists().subreddits, subsSort);
+  const users = sortList(loadLists().users, usersSort);
   const txt = `Subreddits:\n${prefixList(subreddits, 'subreddit').join('\n')}\n\nUsers:\n${prefixList(users, 'user').join('\n')}`;
   const blob = new Blob([txt], {type: 'text/plain'});
   const url = URL.createObjectURL(blob);
@@ -434,18 +485,8 @@ document.getElementById('urt-export-btn').onclick = function() {
 document.getElementById('urt-sort-subs').onchange = function() { refreshTextAreas(); };
 document.getElementById('urt-sort-users').onchange = function() { refreshTextAreas(); };
 
-document.getElementById('urt-subreddits').onblur = function() {
-  let subs = document.getElementById('urt-subreddits').value.trim().split('\n').map(x=>x.replace(/^r\//i,'').trim().toLowerCase()).filter(Boolean);
-  subs = Array.from(new Set(subs));
-  saveLists(subs, loadLists().users);
-  refreshTextAreas();
-};
-document.getElementById('urt-users').onblur = function() {
-  let users = document.getElementById('urt-users').value.trim().split('\n').map(x=>x.replace(/^u\//i,'').trim().toLowerCase()).filter(Boolean);
-  users = Array.from(new Set(users));
-  saveLists(loadLists().subreddits, users);
-  refreshTextAreas();
-};
+document.getElementById('urt-subreddits').onblur = () => saveBox('subreddits');
+document.getElementById('urt-users').onblur = () => saveBox('users');
 
 document.getElementById('urt-file').onchange = function(evt) {
   const file = evt.target.files[0];
@@ -459,33 +500,45 @@ document.getElementById('urt-file').onchange = function(evt) {
 };
 
 document.getElementById('urt-random-story').onclick = async function() {
-  refreshTextAreas();
-  const subs = document.getElementById('urt-subreddits').value
-  .split('\n').map(x => x.replace(/^r\//i, '').trim().toLowerCase()).filter(Boolean);
-  if (!subs.length) return showMsg('No subreddits to pick from!');
-  const chosen = subs[Math.floor(Math.random() * subs.length)];
+  const { subreddits, users } = pickLists(); // ignores the search boxes
+  const all = [...subreddits.map(s => `r/${s}`), ...users.map(u => `user/${u}/submitted`)];
+  if (!all.length) return showMsg('Nothing to pick from. Check your list or "Pick from".');
   try {
-    const resp = await fetch(`https://www.reddit.com/r/${chosen}.json?limit=100`);
-    if (resp.status === 403) return showMsg('Subreddit is private or restricted.');
-    if (resp.status === 404) return showMsg('Subreddit does not exist.');
-    const json = await resp.json();
-    const posts = json.data?.children?.filter(p => p.data?.permalink);
-    if (!posts || posts.length === 0) return showMsg('No posts found for this entry.');
-    const post = posts[Math.floor(Math.random()*posts.length)].data;
+    // Try up to 5 different entries until one has posts
+    let chosen, posts = [];
+    for (let i = 0; i < 5 && all.length && !posts.length; i++) {
+      chosen = all.splice(Math.floor(Math.random() * all.length), 1)[0];
+      const resp = await fetch(`https://www.reddit.com/${chosen}.json?limit=100`);
+      if (resp.status === 429) return showMsg('Reddit rate limit hit. Wait a bit and retry.');
+      const json = resp.ok ? await resp.json() : null; // null: private, banned or missing
+      // Skip pinned posts only in subreddits; authors often pin their own best stories
+      posts = (json?.data?.children || []).map(p => p.data)
+        .filter(p => p.permalink && !(chosen.startsWith('r/') && (p.stickied || p.pinned)))
+        // Skip official mod posts and announcement-type flairs
+        .filter(p => p.distinguished !== 'moderator' &&
+          !/\b(announcement|meta|mod post|update from mods|rules)\b/i.test(p.link_flair_text || ''));
+      if (!posts.length && i < 4 && all.length) {
+        showMsg(`Nothing to open in ${chosen}, skipping and trying another...`);
+        await new Promise(done => setTimeout(done, 1500)); // time to read it
+      }
+    }
+    if (!posts.length) return showMsg(`No posts found, last tried ${chosen}.`);
+    // Prefer stories not opened recently (remembers the last 50)
+    const recent = JSON.parse(localStorage.getItem('urt-recent') || '[]');
+    const fresh = posts.filter(p => !recent.includes(p.permalink));
+    const pool = fresh.length ? fresh : posts;
+    const post = pool[Math.floor(Math.random() * pool.length)];
+    localStorage.setItem('urt-recent', JSON.stringify([post.permalink, ...recent].slice(0, 50)));
     window.location.href = `https://www.reddit.com${post.permalink}`;
   } catch (e) {
-    showMsg('Problem fetching story. Reddit may be rate-limiting, or the entry does not exist.');
+    showMsg('Could not fetch a story. Check your connection.');
   }
 };
 
 document.getElementById('urt-random-link').onclick = function() {
-  refreshTextAreas();
-  const subs = document.getElementById('urt-subreddits').value
-  .split('\n').map(x => x.replace(/^r\//i, '').trim().toLowerCase()).filter(Boolean);
-  const users = document.getElementById('urt-users').value
-  .split('\n').map(x => x.replace(/^u\//i, '').trim().toLowerCase()).filter(Boolean);
+  const { subreddits: subs, users } = pickLists(); // ignores the search boxes
   const all = [...subs.map(s=>({type:'subreddit',name:s})), ...users.map(u=>({type:'user',name:u}))];
-  if (!all.length) return showMsg('No subreddits or users to pick from!');
+  if (!all.length) return showMsg('Nothing to pick from. Check your list or "Pick from".');
   const chosen = all[Math.floor(Math.random()*all.length)];
   if (chosen.type === 'subreddit') {
     window.location.href = `https://www.reddit.com/r/${chosen.name}`;
@@ -518,25 +571,22 @@ document.getElementById('urt-close').onclick = function() {
 };
 
 // --- Floating, Draggable Modal with bounds ---
-let dragOffset = null;
-document.getElementById('urt-modal-container').onmousedown = function(e) {
-  if (e.target.closest('#urt-title-row') || e.target.closest('h2')) {
-    const modal = document.getElementById('urt-modal');
-    dragOffset = { x: e.clientX - modal.offsetLeft, y: e.clientY - modal.offsetTop };
-    document.body.style.userSelect = "none";
-    document.onmousemove = function(ev) {
-      let left = Math.max(0, Math.min(window.innerWidth - modal.offsetWidth, ev.clientX - dragOffset.x));
-      let top = Math.max(0, Math.min(window.innerHeight - modal.offsetHeight, ev.clientY - dragOffset.y));
-      modal.style.left = left + "px";
-      modal.style.top = top + "px";
-    };
-    document.onmouseup = function() {
-      dragOffset = null;
-      document.onmousemove = null;
-      document.onmouseup = null;
-      document.body.style.userSelect = "";
-    };
-  }
+// Move the box itself; #urt-modal covers the whole screen, so it can't move
+document.getElementById('urt-modal-container').onpointerdown = function(e) {
+  if (!e.target.closest('#urt-title-row') || e.target.closest('button')) return;
+  const box = this;
+  const rect = box.getBoundingClientRect();
+  const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
+  Object.assign(box.style, { position: 'fixed', width: rect.width + 'px', left: rect.left + 'px', top: rect.top + 'px' });
+  document.body.style.userSelect = 'none';
+  document.onpointermove = ev => {
+    box.style.left = Math.max(0, Math.min(window.innerWidth - rect.width, ev.clientX - dx)) + 'px';
+    box.style.top = Math.max(0, Math.min(window.innerHeight - rect.height, ev.clientY - dy)) + 'px';
+  };
+  document.onpointerup = document.onpointercancel = () => {
+    document.onpointermove = document.onpointerup = document.onpointercancel = null;
+    document.body.style.userSelect = '';
+  };
 };
 
 refreshTextAreas();
